@@ -19,9 +19,9 @@ jobs:
 
       - name: Build for Android arm64
         working-directory: pumpkin
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: cargo ndk -t arm64-v8a build --release
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+          cargo ndk -t arm64-v8a build --release
 
       - name: Save the binary
         uses: actions/upload-artifact@v4
