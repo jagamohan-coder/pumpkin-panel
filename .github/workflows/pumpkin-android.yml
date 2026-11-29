@@ -1,0 +1,30 @@
+name: Pumpkin Android build test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Pumpkin source
+        run: git clone --depth 1 https://github.com/Pumpkin-MC/Pumpkin.git pumpkin
+
+      - name: Install Rust and Android target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk
+
+      - name: Build for Android arm64
+        working-directory: pumpkin
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: cargo ndk -t arm64-v8a build --release
+
+      - name: Save the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumpkin-android-arm64
+          path: pumpkin/target/aarch64-linux-android/release/pumpkin
