@@ -1,35 +1,230 @@
-name: Pumpkin Android build test
-
+name: Build Pumpkin Panel APK
 on:
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: Get Pumpkin source
         run: git clone --depth 1 https://github.com/Pumpkin-MC/Pumpkin.git pumpkin
-
       - name: Install Rust and Android target
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-linux-android
           cargo install cargo-ndk
-
-      - name: Cache build files
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pumpkin
-
-      - name: Build for Android arm64
+      - name: Build Pumpkin
         working-directory: pumpkin
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
           cargo ndk -t arm64-v8a -P 24 build --release -p pumpkin
-
-      - name: Save the binary
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: pumpkin-android-arm64
-          path: pumpkin/target/aarch64-linux-android/release/pumpkin
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create Android project
+        run: |
+          M=android/app/src/main
+          P=$M/java/com/jagamohan/pumpkinpanel
+          mkdir -p $P $M/assets $M/jniLibs/arm64-v8a
+          cp pumpkin/target/aarch64-linux-android/release/pumpkin $M/jniLibs/arm64-v8a/libpumpkin.so
+          cat > android/settings.gradle.kts <<'EOF'
+          pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}
+          dependencyResolutionManagement{repositories{google();mavenCentral()}}
+          rootProject.name="PumpkinPanel"
+          include(":app")
+          EOF
+          cat > android/build.gradle.kts <<'EOF'
+          plugins{
+            id("com.android.application") version "8.7.3" apply false
+            id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          echo "org.gradle.jvmargs=-Xmx2g" > android/gradle.properties
+          cat > android/app/build.gradle.kts <<'EOF'
+          plugins{id("com.android.application");id("org.jetbrains.kotlin.android")}
+          android{
+            namespace="com.jagamohan.pumpkinpanel"
+            compileSdk=35
+            defaultConfig{applicationId="com.jagamohan.pumpkinpanel";minSdk=24;targetSdk=33;versionCode=1;versionName="0.1"
+              ndk{abiFilters+="arm64-v8a"}}
+            packaging{jniLibs{useLegacyPackaging=true;keepDebugSymbols+="**/libpumpkin.so"}}
+            compileOptions{sourceCompatibility=JavaVersion.VERSION_17;targetCompatibility=JavaVersion.VERSION_17}
+            kotlinOptions{jvmTarget="17"}
+          }
+          EOF
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <application android:label="Pumpkin Panel" android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Svc" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > $P/Main.kt <<'EOF'
+          package com.jagamohan.pumpkinpanel
+          import android.app.*
+          import android.content.*
+          import android.os.*
+          import android.webkit.*
+          import org.json.*
+          import java.io.*
+
+          object Srv {
+            var p: Process? = null
+            val logs = ArrayList<String>()
+            lateinit var dir: File
+            lateinit var bin: String
+            @Synchronized fun add(s: String) { logs.add(s.replace(Regex("\u001B\\[[0-9;]*m"), "")); if (logs.size > 2000) logs.removeAt(0) }
+            @Synchronized fun tail(): String = logs.takeLast(300).joinToString("\n")
+            fun running() = p?.isAlive == true
+            fun start() {
+              if (running()) return
+              File(dir, "plugins").mkdirs()
+              try {
+                val pr = ProcessBuilder(bin).directory(dir).redirectErrorStream(true).start()
+                p = pr
+                add("[Panel] Server started")
+                Thread { try { pr.inputStream.bufferedReader().forEachLine { add(it) } } catch (e: Exception) {}; add("[Panel] Server exited") }.start()
+              } catch (e: Exception) { add("[Panel] Start failed: " + e.message) }
+            }
+            fun send(c: String) { p?.let { try { it.outputStream.write((c + "\n").toByteArray()); it.outputStream.flush() } catch (e: Exception) {} } }
+            fun stop() { val x = p ?: return; send("stop"); Thread { Thread.sleep(8000); if (x.isAlive) x.destroy() }.start() }
+            fun kill() { p?.destroyForcibly() }
+          }
+
+          class Svc : Service() {
+            var wl: PowerManager.WakeLock? = null
+            override fun onBind(i: Intent?): IBinder? = null
+            override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+              if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("s", "Server", NotificationManager.IMPORTANCE_LOW))
+              val n = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "s") else Notification.Builder(this)
+              startForeground(1, n.setContentTitle("Pumpkin server is running").setSmallIcon(android.R.drawable.ic_media_play).build())
+              if (wl == null) { wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pp:s"); wl?.acquire() }
+              return START_STICKY
+            }
+            override fun onDestroy() { wl?.release(); super.onDestroy() }
+          }
+
+          class Bridge(val a: Main) {
+            fun safe(p: String): File {
+              val f = File(Srv.dir, p).canonicalFile
+              return if (f.path.startsWith(Srv.dir.canonicalPath)) f else File(Srv.dir, "__blocked__")
+            }
+            @JavascriptInterface fun start() { a.svc(); Srv.start() }
+            @JavascriptInterface fun stop() = Srv.stop()
+            @JavascriptInterface fun kill() = Srv.kill()
+            @JavascriptInterface fun send(c: String) = Srv.send(c)
+            @JavascriptInterface fun running(): Boolean = Srv.running()
+            @JavascriptInterface fun logs(): String = Srv.tail()
+            @JavascriptInterface fun ls(p: String): String {
+              val r = JSONArray()
+              safe(p).listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name }))?.forEach { r.put(JSONObject().put("n", it.name).put("d", it.isDirectory)) }
+              return r.toString()
+            }
+            @JavascriptInterface fun rm(p: String) { val f = safe(p); if (f != Srv.dir.canonicalFile) f.deleteRecursively() }
+            @JavascriptInterface fun mkdir(p: String) { safe(p).mkdirs() }
+            @JavascriptInterface fun mv(x: String, y: String) { val d = safe(y); d.parentFile?.mkdirs(); safe(x).renameTo(d) }
+            @JavascriptInterface fun canEdit(p: String): Boolean { val f = safe(p); return f.isFile && f.length() < 200000 && f.extension.lowercase() in setOf("toml", "json", "txt", "properties", "yml", "yaml", "cfg", "conf", "log", "md") }
+            @JavascriptInterface fun read(p: String): String = safe(p).readText()
+            @JavascriptInterface fun write(p: String, t: String) { safe(p).writeText(t) }
+            @JavascriptInterface fun pick(d: String) { a.runOnUiThread { a.pick(d) } }
+          }
+
+          class Main : Activity() {
+            lateinit var web: WebView
+            var pickDir = ""
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              Srv.dir = File(filesDir, "server")
+              Srv.dir.mkdirs()
+              Srv.bin = applicationInfo.nativeLibraryDir + "/libpumpkin.so"
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+              web = WebView(this)
+              web.settings.javaScriptEnabled = true
+              web.webChromeClient = WebChromeClient()
+              web.addJavascriptInterface(Bridge(this), "Android")
+              web.loadUrl("file:///android_asset/index.html")
+              setContentView(web)
+            }
+            fun svc() { val i = Intent(this, Svc::class.java); if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i) }
+            fun pick(d: String) { pickDir = d; startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 7) }
+            override fun onActivityResult(r: Int, c: Int, d: Intent?) {
+              val u = d?.data
+              if (r == 7 && c == RESULT_OK && u != null) {
+                var n = "file"
+                contentResolver.query(u, null, null, null, null)?.use { q -> if (q.moveToFirst()) { val k = q.getColumnIndex("_display_name"); if (k >= 0) n = q.getString(k) } }
+                val t = File(Srv.dir, pickDir).canonicalFile
+                if (t.path.startsWith(Srv.dir.canonicalPath)) { t.mkdirs(); contentResolver.openInputStream(u)?.use { s -> File(t, File(n).name).outputStream().use { o -> s.copyTo(o) } } }
+                web.evaluateJavascript("refresh()", null)
+              }
+            }
+            override fun onBackPressed() { moveTaskToBack(true) }
+          }
+          EOF
+          cat > $M/assets/index.html <<'EOF'
+          <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          :root{--bg:#17131f;--sf:#221c2e;--ac:#ff8a1f;--tx:#f4eefb;--mu:#a79cbb}
+          *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif;padding-bottom:70px}
+          header{display:flex;justify-content:space-between;padding:14px 16px}h1{font-size:18px;margin:0}
+          .v{display:none;padding:0 16px}.v.a{display:block}
+          button{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:#2d2540;color:var(--tx);min-height:44px;white-space:nowrap}
+          .p{background:var(--ac);color:#1a0f00;font-weight:700}
+          .t{background:#0e0b14;color:#d9ffe0;border-radius:12px;padding:12px;height:55vh;overflow:auto;font:12px/1.5 monospace;white-space:pre-wrap;margin:10px 0}
+          input,textarea{font:inherit;background:var(--sf);color:var(--tx);border:1px solid #3a3050;border-radius:10px;padding:10px;width:100%}
+          .r{display:flex;align-items:center;gap:10px;padding:11px;background:var(--sf);border-radius:10px;margin-bottom:6px}
+          .r span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .bar{display:flex;gap:6px;overflow-x:auto;margin:10px 0}
+          nav{position:fixed;bottom:0;left:0;right:0;display:grid;grid-template-columns:1fr 1fr;background:var(--sf)}
+          nav button{background:none;border-radius:0}nav .a{color:var(--ac);box-shadow:inset 0 2px var(--ac)}
+          </style></head><body>
+          <header><h1>Pumpkin Panel</h1><b id="st">Offline</b></header>
+          <div class="v a" id="c"><div class="bar"><button class="p" id="go">Start</button><button id="kl">Kill</button></div>
+          <div class="t" id="tm"></div><div style="display:flex;gap:8px"><input id="ci" placeholder="command"><button class="p" id="sd">Send</button></div></div>
+          <div class="v" id="f"><p id="cr" style="color:var(--mu)"></p><div class="bar"><button class="p" id="up">Upload</button><button id="nf">New folder</button><button id="mp">To plugins</button><button id="rm">Delete</button></div><div id="fl"></div></div>
+          <div class="v" id="e"><p id="en"></p><textarea id="ea" rows="16"></textarea><div class="bar"><button class="p" id="sv">Save</button><button id="cl">Close</button></div></div>
+          <nav><button class="a" id="n1">Console</button><button id="n2">Files</button></nav>
+          <script>
+          const A=Android,$=i=>document.getElementById(i);let cwd='',last='',ef='';
+          function show(v){for(const x of['c','f','e'])$(x).classList.toggle('a',x==v);$('n1').classList.toggle('a',v=='c');$('n2').classList.toggle('a',v!='c')}
+          $('n1').onclick=()=>show('c');$('n2').onclick=()=>{show('f');ls()};
+          $('go').onclick=()=>A.running()?A.stop():A.start();
+          $('kl').onclick=()=>A.kill();
+          function sd(){const v=$('ci').value.trim();if(v){A.send(v);$('ci').value=''}}
+          $('sd').onclick=sd;$('ci').onkeydown=e=>{if(e.key=='Enter')sd()};
+          setInterval(()=>{const r=A.running();$('st').textContent=r?'Online':'Offline';$('go').textContent=r?'Stop':'Start';const t=A.logs();if(t!=last){last=t;$('tm').textContent=t;$('tm').scrollTop=1e9}},1000);
+          const j=n=>cwd?cwd+'/'+n:n;
+          function ls(){$('cr').textContent='server/'+cwd;const l=JSON.parse(A.ls(cwd)),f=$('fl');f.innerHTML='';
+            if(cwd){const b=document.createElement('div');b.className='r';b.textContent='.. back';b.onclick=()=>{cwd=cwd.split('/').slice(0,-1).join('/');ls()};f.appendChild(b)}
+            l.forEach(x=>{const r=document.createElement('div');r.className='r';const c=document.createElement('input');c.type='checkbox';c.dataset.n=x.n;c.style.width='20px';const s=document.createElement('span');s.textContent=(x.d?'[dir] ':'')+x.n;s.onclick=()=>{if(x.d){cwd=j(x.n);ls()}else edit(x.n)};r.append(c,s);f.appendChild(r)})}
+          const sel=()=>[...document.querySelectorAll('#fl input:checked')].map(i=>i.dataset.n);
+          $('up').onclick=()=>A.pick(cwd);
+          $('nf').onclick=()=>{const n=prompt('Folder name');if(n){A.mkdir(j(n));ls()}};
+          $('rm').onclick=()=>{const s=sel();if(s.length&&confirm('Delete '+s.length+' item(s)?')){s.forEach(n=>A.rm(j(n)));ls()}};
+          $('mp').onclick=()=>{sel().forEach(n=>A.mv(j(n),'plugins/'+n));ls()};
+          function edit(n){ef=j(n);if(!A.canEdit(ef)){alert('This file cannot be edited here');return}$('en').textContent=ef;$('ea').value=A.read(ef);show('e')}
+          $('sv').onclick=()=>{A.write(ef,$('ea').value);show('f');ls()};
+          $('cl').onclick=()=>{show('f')};
+          function refresh(){ls()}
+          </script></body></html>
+          EOF
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PumpkinPanel-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
